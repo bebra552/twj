@@ -1,0 +1,400 @@
+// ========================
+// Глобальные переменные
+// ========================
+window.chatHistory = window.chatHistory || [];
+let observer = null;
+let isObserving = false;
+
+// ========================
+// Функция обработки сообщения (ИСПРАВЛЕННАЯ ВЕРСИЯ)
+// ========================
+function handleNewMessage(messageElement) {
+    try {
+        // --- УЛУЧШЕННОЕ ИЗВЛЕЧЕНИЕ ВРЕМЕНИ ---
+        let chatTime = '';
+        
+        // Метод 1: Прямое извлечение из элемента timestamp
+        const timestampElement = messageElement.querySelector('.chat-line__timestamp[data-a-target="chat-timestamp"]');
+        if (timestampElement) {
+            chatTime = timestampElement.textContent.trim();
+        }
+        
+        // Метод 2: Если не получилось, ищем любой элемент с классом chat-line__timestamp
+        if (!chatTime) {
+            const timestampAny = messageElement.querySelector('.chat-line__timestamp');
+            if (timestampAny) {
+                chatTime = timestampAny.textContent.trim();
+            }
+        }
+        
+        // Метод 3: Извлечение из aria-label (запасной вариант)
+        if (!chatTime) {
+            const ariaLabel = messageElement.getAttribute('aria-label') || '';
+            // Улучшенный regex для поиска времени в формате HH:MM или H:MM
+            const timeMatch = ariaLabel.match(/Время отправки:\s*(\d{1,2}:\d{2})/i);
+            if (timeMatch) {
+                chatTime = timeMatch[1];
+            } else {
+                // Еще один запасной вариант - ищем просто паттерн времени
+                const simpleTimeMatch = ariaLabel.match(/(\d{1,2}:\d{2})/);
+                if (simpleTimeMatch) {
+                    chatTime = simpleTimeMatch[1];
+                }
+            }
+        }
+        
+        // Метод 4: Если всё еще пусто, используем текущее время
+        if (!chatTime) {
+            const now = new Date();
+            chatTime = now.toLocaleTimeString('ru-RU', { 
+                hour: '2-digit', 
+                minute: '2-digit',
+                hour12: false 
+            });
+        }
+
+        // --- ОСТАЛЬНЫЕ ДАННЫЕ ---
+        const username = messageElement.getAttribute('data-a-user') || 'unknown';
+        
+        const displayNameElement = messageElement.querySelector('.chat-author__display-name[data-a-target="chat-message-username"]');
+        const displayName = displayNameElement?.textContent.trim() || username;
+        
+        // Улучшенный поиск текста сообщения
+        let text = '';
+        const textElement = messageElement.querySelector('.text-fragment[data-a-target="chat-message-text"]');
+        if (textElement) {
+            text = textElement.textContent.trim();
+        } else {
+            // Запасной вариант
+            const messageBodyElement = messageElement.querySelector('[data-a-target="chat-line-message-body"]');
+            if (messageBodyElement) {
+                text = messageBodyElement.textContent.trim();
+            }
+        }
+
+        // Собираем бейджи
+        const badgeElements = messageElement.querySelectorAll('button[data-a-target="chat-badge"] img');
+        const badgeAlts = Array.from(badgeElements).map(img => img.alt || '').filter(Boolean).join('; ');
+        const badgeAriaLabels = Array.from(badgeElements).map(img => img.getAttribute('aria-label') || '').filter(Boolean).join('; ');
+
+        // Точное время логирования (для аналитики, сортировки)
+        const loggedAt = new Date().toISOString();
+
+        // Формируем ссылку на профиль пользователя
+        const profileUrl = `https://www.twitch.tv/${username}`;
+
+        // Формируем объект с данными
+        const messageData = {
+            username,
+            displayName,
+            chatTime,
+            text,
+            profileUrl,
+            badgeAlts,
+            badgeAriaLabels,
+            loggedAt
+        };
+
+        // Сохраняем в историю
+        window.chatHistory.push(messageData);
+
+        // Обновляем счетчик на UI
+        updateUI();
+
+        // Выводим в консоль
+        console.log('📩 Новое сообщение:', messageData);
+
+    } catch (err) {
+        console.error('Ошибка при парсинге сообщения:', err, messageElement);
+    }
+}
+
+// ========================
+// Функция экспорта в CSV
+// ========================
+function exportToCSV() {
+    if (window.chatHistory.length === 0) {
+        alert('Нет данных для экспорта!');
+        return;
+    }
+
+    // Заголовки CSV
+    const headers = [
+        'username',
+        'displayName',
+        'chatTime',
+        'text',
+        'profileUrl',
+        'badgeAlts',
+        'badgeAriaLabels',
+        'loggedAt'
+    ];
+
+    // Экранирование значений для CSV
+    const escapeCSV = (str) => {
+        if (str === undefined || str === null) str = '';
+        str = String(str).replace(/"/g, '""'); // Экранируем кавычки
+        return `"${str}"`; // Оборачиваем в кавычки
+    };
+
+    // Преобразуем данные в строки CSV
+    const rows = window.chatHistory.map(msg =>
+        headers.map(header => escapeCSV(msg[header])).join(',')
+    );
+
+    // Собираем CSV
+    const csvContent = [headers.join(','), ...rows].join('\n');
+
+    // Добавляем BOM для корректного отображения кириллицы
+    const BOM = '\uFEFF';
+    const csvWithBOM = BOM + csvContent;
+
+    // Создаём Blob и ссылку для скачивания
+    const blob = new Blob([csvWithBOM], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `twitch_chat_${new Date().toISOString().slice(0,19).replace(/:/g, '-')}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    alert(`✅ Экспортировано ${window.chatHistory.length} сообщений.`);
+}
+
+// ========================
+// Функция запуска наблюдателя
+// ========================
+function startObserver() {
+    if (isObserving) {
+        alert('Наблюдатель уже запущен!');
+        return;
+    }
+
+    const chatContainerSelector = '.chat-scrollable-area__message-container';
+    const chatContainer = document.querySelector(chatContainerSelector);
+
+    if (!chatContainer) {
+        alert('❌ Контейнер чата не найден. Убедитесь, что вы на странице стрима и чат загружен.');
+        return;
+    }
+
+    // Обрабатываем уже существующие сообщения
+    const existingMessages = chatContainer.querySelectorAll('.chat-line__message[data-a-target="chat-line-message"]');
+    console.log(`🔍 Найдено ${existingMessages.length} существующих сообщений`);
+    existingMessages.forEach(handleNewMessage);
+
+    observer = new MutationObserver((mutations) => {
+        mutations.forEach((mutation) => {
+            mutation.addedNodes.forEach((node) => {
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                    // Проверяем, является ли сам добавленный узел сообщением
+                    if (node.classList?.contains('chat-line__message')) {
+                        handleNewMessage(node);
+                    }
+                    // А также ищем сообщения внутри добавленного узла
+                    const messages = node.querySelectorAll('.chat-line__message[data-a-target="chat-line-message"]');
+                    messages.forEach(handleNewMessage);
+                }
+            });
+        });
+    });
+
+    observer.observe(chatContainer, {
+        childList: true,
+        subtree: true
+    });
+
+    isObserving = true;
+    console.log('🚀 Наблюдатель за чатом запущен!');
+    updateUI();
+}
+
+// ========================
+// Функция остановки наблюдателя
+// ========================
+function stopObserver() {
+    if (observer && isObserving) {
+        observer.disconnect();
+        isObserving = false;
+        console.log('🛑 Наблюдатель остановлен.');
+        updateUI();
+    } else {
+        alert('Наблюдатель не запущен!');
+    }
+}
+
+// ========================
+// Функция очистки истории
+// ========================
+function clearHistory() {
+    if (confirm(`Вы уверены, что хотите очистить ${window.chatHistory.length} сообщений?`)) {
+        window.chatHistory = [];
+        updateUI();
+        console.log('🗑️ История сообщений очищена.');
+    }
+}
+
+// ========================
+// UI: Создание кнопок управления
+// ========================
+function createControlUI() {
+    // Удаляем старые кнопки, если есть
+    const existing = document.getElementById('twitch-chat-csv-controls');
+    if (existing) existing.remove();
+
+    // Создаём контейнер
+    const container = document.createElement('div');
+    container.id = 'twitch-chat-csv-controls';
+    container.style.cssText = `
+        position: fixed;
+        top: 10px;
+        right: 10px;
+        background: linear-gradient(145deg, #0e0e10, #18181b);
+        color: #efeff1;
+        padding: 18px;
+        border-radius: 8px;
+        z-index: 99999;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        box-shadow: 0 8px 32px rgba(0,0,0,0.6), 0 0 0 1px rgba(145, 70, 255, 0.2);
+        border: 1px solid #2f2f35;
+        min-width: 240px;
+        backdrop-filter: blur(16px);
+    `;
+
+    // Заголовок
+    const title = document.createElement('h3');
+    title.textContent = '📊 Twitch Chat Logger';
+    title.style.cssText = 'margin: 0 0 10px 0; font-size: 16px; font-weight: 600; text-align: center; color: #9147ff; text-shadow: 0 0 10px rgba(145, 70, 255, 0.3);';
+
+    // Создаем функцию для кнопок
+    const createButton = (text, color, hoverColor, onClick) => {
+        const btn = document.createElement('button');
+        btn.textContent = text;
+        btn.style.cssText = `
+            padding: 12px 16px; 
+            background: ${color}; 
+            color: #ffffff; 
+            border: none; 
+            border-radius: 6px; 
+            cursor: pointer; 
+            font-weight: 600; 
+            transition: all 0.2s ease; 
+            font-size: 13px;
+            outline: none;
+            text-shadow: 0 1px 2px rgba(0,0,0,0.4);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            position: relative;
+            overflow: hidden;
+        `;
+        
+        btn.onmouseover = () => {
+            btn.style.background = hoverColor;
+            btn.style.transform = 'translateY(-1px)';
+            btn.style.boxShadow = '0 4px 12px rgba(0,0,0,0.4)';
+        };
+        btn.onmouseout = () => {
+            btn.style.background = color;
+            btn.style.transform = 'translateY(0)';
+            btn.style.boxShadow = '0 2px 8px rgba(0,0,0,0.3)';
+        };
+        btn.onclick = onClick;
+        return btn;
+    };
+
+    // Кнопки в фиолетовой гамме Twitch
+    const btnStart = createButton('▶️ Запустить запись', '#9147ff', '#a970ff', startObserver);
+    const btnStop = createButton('⏹ Остановить запись', '#6441a5', '#7c5fd9', stopObserver);
+    const btnExport = createButton('💾 Экспортировать CSV', '#b19cd9', '#c9b6e6', exportToCSV);
+    const btnClear = createButton('🗑️ Очистить историю', '#772ce8', '#8a4fff', clearHistory);
+
+    // Статус
+    const status = document.createElement('div');
+    status.id = 'logger-status';
+    status.textContent = 'Статус: не запущен';
+    status.style.cssText = 'font-size: 12px; opacity: 0.9; text-align: center; margin-top: 8px; color: #adadb8;';
+
+    // Счётчик
+    const counter = document.createElement('div');
+    counter.id = 'logger-counter';
+    counter.textContent = 'Сообщений: 0';
+    counter.style.cssText = 'font-size: 12px; opacity: 0.9; font-weight: 600; text-align: center; color: #9147ff;';
+
+    // Добавляем всё в контейнер
+    container.append(title, btnStart, btnStop, btnExport, btnClear, status, counter);
+    document.body.appendChild(container);
+
+    // Делаем контейнер перетаскиваемым
+    let isDragging = false;
+    let startX, startY, startLeft, startTop;
+
+    title.style.cursor = 'move';
+    title.onmousedown = (e) => {
+        isDragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startLeft = container.offsetLeft;
+        startTop = container.offsetTop;
+        e.preventDefault();
+    };
+
+    document.onmousemove = (e) => {
+        if (isDragging) {
+            container.style.left = (startLeft + e.clientX - startX) + 'px';
+            container.style.top = (startTop + e.clientY - startY) + 'px';
+            container.style.right = 'auto';
+        }
+    };
+
+    document.onmouseup = () => {
+        isDragging = false;
+    };
+}
+
+// ========================
+// Обновление UI (счётчик и статус)
+// ========================
+function updateUI() {
+    const statusEl = document.getElementById('logger-status');
+    const counterEl = document.getElementById('logger-counter');
+    if (statusEl) statusEl.textContent = `Статус: ${isObserving ? 'запущен 🟢' : 'остановлен 🔴'}`;
+    if (counterEl) counterEl.textContent = `Сообщений: ${window.chatHistory.length}`;
+}
+
+// ========================
+// Функция отладки для проверки структуры сообщений
+// ========================
+function debugMessage() {
+    const messages = document.querySelectorAll('.chat-line__message[data-a-target="chat-line-message"]');
+    if (messages.length > 0) {
+        const lastMessage = messages[messages.length - 1];
+        console.group('🔍 Отладка структуры сообщения:');
+        console.log('Element:', lastMessage);
+        console.log('aria-label:', lastMessage.getAttribute('aria-label'));
+        console.log('timestamp element:', lastMessage.querySelector('.chat-line__timestamp'));
+        console.log('timestamp text:', lastMessage.querySelector('.chat-line__timestamp')?.textContent);
+        console.log('username:', lastMessage.getAttribute('data-a-user'));
+        console.log('display name:', lastMessage.querySelector('.chat-author__display-name')?.textContent);
+        console.log('message text:', lastMessage.querySelector('.text-fragment[data-a-target="chat-message-text"]')?.textContent);
+        console.groupEnd();
+    } else {
+        console.log('❌ Сообщения не найдены');
+    }
+}
+
+// Добавляем функцию отладки в глобальную область
+window.debugTwitchMessage = debugMessage;
+
+// ========================
+// Инициализация
+// ========================
+(function init() {
+    createControlUI();
+    updateUI();
+    console.log('✅ Twitch Chat Logger UI готов. Нажмите "Запустить запись", чтобы начать сбор сообщений.');
+    console.log('💡 Для отладки используйте: window.debugTwitchMessage()');
+})();
